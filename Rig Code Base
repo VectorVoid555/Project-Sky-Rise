@@ -1,0 +1,223 @@
+-- Rig.Build    (server) turns a raw imported model into a flyable aircraft: root part, welds, seat, afterburner.
+-- Rig.Bind     (client) animates control surfaces, canopy, landing gear and afterburner from a definition.
+-- Nothing here knows which aircraft it is dealing with; every model-specific number lives in its definition.
+local Rig = {}
+Rig.__index = Rig
+
+local rad, clamp = math.rad, math.clamp
+
+local function smooth(t) return t * t * (3 - 2 * t) end
+local function moveToward(cur, target, step)
+	local d = target - cur
+	if math.abs(d) <= step then return target end
+	return cur + (d > 0 and step or -step)
+end
+local function pose(j, angleDeg, lift)
+	local p = j.pivot
+	j.weld.C0 = CFrame.new(0, lift or 0, 0) * CFrame.new(p) * CFrame.fromAxisAngle(j.axis, rad(angleDeg)) * CFrame.new(-p) * j.base
+end
+
+---------------------------------------------------------------- Build (server)
+function Rig.Build(model, def)
+	if model:GetAttribute("Built") then return end
+	local S = def.Scale
+	local B = def.Build
+
+	local root = Instance.new("Part")
+	root.Name = "Root"
+	root.Size = Vector3.one
+	root.Transparency = 1
+	root.CanCollide, root.CanQuery, root.CanTouch, root.Anchored = false, false, false, false
+	root.CFrame = model:GetPivot() * B.OriginOffset -- aircraft frame: nose = -Z, up = +Y, right = +X
+	root.Parent = model
+	model.PrimaryPart = root
+	model:ScaleTo(S)
+
+	for _, p in ipairs(model:GetDescendants()) do
+		if p:IsA("BasePart") and p ~= root then
+			p.Anchored, p.CanCollide, p.CanTouch, p.Massless = false, false, false, true
+			local w = Instance.new("Weld")
+			w.Name = "Rig_" .. p.Name
+			w.Part0, w.Part1 = root, p
+			w.C0 = root.CFrame:Inverse() * p.CFrame
+			w.C1 = CFrame.new()
+			w:SetAttribute("BaseC0", w.C0)
+			w.Parent = root
+		end
+	end
+
+	local function attach(part, cf)
+		part.CFrame = cf
+		part.Massless = true
+		local w = Instance.new("Weld")
+		w.Part0, w.Part1 = root, part
+		w.C0 = root.CFrame:Inverse() * cf
+		w.Parent = part
+		part.Parent = model
+	end
+
+	local seat = Instance.new("Seat")
+	seat.Name = "PilotSeat"
+	seat.Size = Vector3.new(2, 0.6, 2)
+	seat.Transparency = 1
+	seat.CanCollide, seat.CanQuery = false, false
+	attach(seat, root.CFrame * CFrame.new(B.SeatOffset * S))
+
+	if B.Afterburner then
+		local a = B.Afterburner
+		local ab = Instance.new("Part")
+		ab.Name = "Afterburner"
+		ab.Shape = Enum.PartType.Cylinder
+		ab.Size = Vector3.new(a.Length * S, a.Diameter * S, a.Diameter * S)
+		ab.Material = Enum.Material.Neon
+		ab.Color = Color3.fromRGB(255, 140, 50)
+		ab.Transparency = 1
+		ab.CanCollide, ab.CanQuery, ab.CanTouch, ab.CastShadow = false, false, false, false
+		local light = Instance.new("PointLight")
+		light.Color = Color3.fromRGB(255, 150, 60)
+		light.Range, light.Brightness = 0, 0
+		light.Parent = ab
+		attach(ab, root.CFrame * CFrame.new(a.Offset * S) * CFrame.Angles(0, math.pi / 2, 0))
+	end
+
+	model:SetAttribute("Scale", S)
+	model:SetAttribute("Built", true)
+	model.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
+end
+
+-- returns the names of parts the definition refers to that the model does not have
+function Rig.Validate(model, def)
+	local missing = {}
+	local function need(name)
+		if not model:FindFirstChild(name, true) then table.insert(missing, name) end
+	end
+	for _, s in ipairs(def.Surfaces or {}) do need(s.Part) end
+	if def.Canopy then need(def.Canopy.Part) end
+	if def.Gear then
+		for _, r in ipairs(def.Gear.Retract or {}) do need(r.Part) end
+		for _, n in ipairs(def.Gear.WhenDown or {}) do need(n) end
+		for _, n in ipairs(def.Gear.WhenUp or {}) do need(n) end
+	end
+	return missing
+end
+
+function Rig.ApplyStyles(model, def)
+	for name, props in pairs(def.Styles or {}) do
+		local p = model:FindFirstChild(name, true)
+		if p then for k, v in pairs(props) do p[k] = v end end
+	end
+end
+
+---------------------------------------------------------------- Bind (client)
+function Rig.Bind(model, def)
+	local root = model.PrimaryPart
+	local S = model:GetAttribute("Scale") or def.Scale
+	local self = setmetatable({ Model = model, Root = root, Def = def, Scale = S }, Rig)
+
+	local function joint(spec)
+		local w = root:FindFirstChild("Rig_" .. spec.Part)
+		if not w then return nil end
+		return { weld = w, base = w:GetAttribute("BaseC0") or w.C0, pivot = spec.Pivot * S, axis = spec.Axis.Unit, spec = spec }
+	end
+	local function parts(names)
+		local out = {}
+		for _, n in ipairs(names or {}) do
+			local p = model:FindFirstChild(n, true)
+			if p then table.insert(out, p) end
+		end
+		return out
+	end
+
+	self.Surfaces = {}
+	for _, s in ipairs(def.Surfaces or {}) do
+		local j = joint(s)
+		if j then table.insert(self.Surfaces, j) end
+	end
+	self.CanopyJoint = def.Canopy and joint(def.Canopy) or nil
+	self.CanopyPos, self.CanopyTarget = 0, 0
+
+	self.HasGear = def.Gear ~= nil
+	self.GearJoints, self.WhenDown, self.WhenUp = {}, {}, {}
+	self.GearPos = (def.Gear and def.Gear.StartDown) and 1 or 0
+	self.GearTarget = self.GearPos
+	if def.Gear then
+		for _, r in ipairs(def.Gear.Retract or {}) do
+			local j = joint(r)
+			if j then table.insert(self.GearJoints, j) end
+		end
+		self.WhenDown, self.WhenUp = parts(def.Gear.WhenDown), parts(def.Gear.WhenUp)
+	end
+	self.Afterburner = model:FindFirstChild("Afterburner")
+	self._visible = nil
+	self:_applyVisibility()
+	return self
+end
+
+function Rig:SetGearDown(down)
+	if not self.HasGear then return end
+	self.GearPos = down and 1 or 0
+	self.GearTarget = self.GearPos
+	self._visible = nil
+	self:_applyVisibility()
+end
+function Rig:ToggleGear()
+	if self.HasGear then self.GearTarget = 1 - self.GearTarget end
+end
+function Rig:ToggleCanopy()
+	if self.CanopyJoint then self.CanopyTarget = 1 - self.CanopyTarget end
+end
+function Rig:IsGearDown()
+	return self.HasGear and self.GearPos > 0.5
+end
+function Rig:GearText()
+	if not self.HasGear then return nil end
+	if self.GearPos >= 0.99 then return "DOWN" end
+	if self.GearPos <= 0.01 then return "UP" end
+	return "MOVING"
+end
+
+function Rig:_applyVisibility()
+	local visible = self.GearPos > 0.04
+	if visible == self._visible then return end
+	self._visible = visible
+	for _, p in ipairs(self.WhenDown) do p.Transparency = visible and 0 or 1 end
+	for _, p in ipairs(self.WhenUp) do p.Transparency = visible and 1 or 0 end
+end
+
+-- ctl = { Pitch, Roll, Yaw } smoothed -1..1; throttle01 = 0..1
+function Rig:Update(dt, ctl, throttle01)
+	local def = self.Def
+	for _, j in ipairs(self.Surfaces) do
+		local g = j.spec.Gains
+		pose(j, (g.Pitch or 0) * ctl.Pitch + (g.Roll or 0) * ctl.Roll + (g.Yaw or 0) * ctl.Yaw)
+	end
+
+	if self.CanopyJoint then
+		self.CanopyPos = moveToward(self.CanopyPos, self.CanopyTarget, dt / (def.Canopy.Time or 2.5))
+		pose(self.CanopyJoint, smooth(self.CanopyPos) * (def.Canopy.OpenAngle or 50))
+	end
+
+	if self.HasGear then
+		self.GearPos = moveToward(self.GearPos, self.GearTarget, dt / (def.Gear.Time or 3))
+		local e = smooth(1 - self.GearPos) -- 0 = down, 1 = fully retracted
+		for _, j in ipairs(self.GearJoints) do
+			pose(j, e * j.spec.Angle, e * (j.spec.Lift or 0) * self.Scale)
+		end
+		self:_applyVisibility()
+	end
+
+	local ab = self.Afterburner
+	if ab then
+		local th = (def.Afterburner and def.Afterburner.Threshold) or 0.55
+		local glow = clamp((throttle01 - th) / (1 - th), 0, 1)
+		ab.Transparency = glow > 0.1 and (0.8 - glow * 0.5) or 1
+		ab.Color = Color3.fromRGB(255, 120 + glow * 100, 40 + glow * 120)
+		local light = ab:FindFirstChildOfClass("PointLight")
+		if light then
+			light.Range = 10 + glow * 40
+			light.Brightness = glow * 4
+		end
+	end
+end
+
+return Rig
